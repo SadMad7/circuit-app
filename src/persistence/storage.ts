@@ -5,16 +5,23 @@
 
 const STORAGE_KEY = 'circuitlingo-progress-v1';
 
+/**
+ * The completed set is the ONLY progression state persisted. Everything else
+ * (unlocked lessons, next-enabled, sandbox unlock, first-completion) is
+ * derived from it on read — persisting any derived value would create a
+ * second source of truth that can drift from the set.
+ *
+ * currentLessonId is a UI convenience (where to resume), not progression
+ * truth. Older stored blobs may carry a sandboxUnlocked key; it is ignored.
+ */
 export interface PersistedProgress {
   currentLessonId: string;
   completedLessons: Record<string, boolean>;
-  sandboxUnlocked: boolean;
 }
 
 const DEFAULTS: PersistedProgress = {
   currentLessonId: 'lesson-01-complete-loop',
   completedLessons: {},
-  sandboxUnlocked: false,
 };
 
 export function loadProgress(): PersistedProgress {
