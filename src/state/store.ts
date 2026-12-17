@@ -4,7 +4,7 @@
  * Holds:
  *   • React Flow nodes + edges (the canvas state)
  *   • Latest SolveResult (updated on every connect/disconnect)
- *   • Lesson progression (currentLessonId, completed map, sandboxUnlocked)
+ *   • Lesson progression (currentLessonId, completed map — everything else derived)
  *
  * The store is NOT the Circuit domain model — it holds React Flow types.
  * solver/index.ts bridges the two.
@@ -34,8 +34,53 @@ import { lesson01 } from '../lessons/definitions/lesson-01-complete-loop';
 import { lesson02 } from '../lessons/definitions/lesson-02-resistor';
 import { lesson03 } from '../lessons/definitions/lesson-03-ohms-law';
 import { lesson04 } from '../lessons/definitions/lesson-04-series';
+import { lesson05 } from '../lessons/definitions/lesson-05-parallel';
 
-const LESSONS: Lesson[] = [lesson01, lesson02, lesson03, lesson04];
+const LESSONS: Lesson[] = [lesson01, lesson02, lesson03, lesson04, lesson05];
+
+/** Ordered lesson ids — the canonical progression order for navigation. */
+export const LESSON_IDS: string[] = LESSONS.map((l) => l.id);
+
+/**
+ * The access predicate — the single source all navigation controls read from.
+ *
+ * A lesson is navigable iff it is in the completed set, OR it is the lowest-id
+ * lesson NOT in the completed set (the "current" lesson — the first incomplete
+ * one). Everything past the current lesson is locked. Derived on read from
+ * the completed set; never stored.
+ */
+export function isLessonNavigable(
+  completedLessons: Record<string, boolean>,
+  lessonId: string,
+): boolean {
+  if (completedLessons[lessonId]) return true;
+  const firstIncomplete = LESSON_IDS.find((id) => !completedLessons[id]);
+  return lessonId === firstIncomplete;
+}
+
+/**
+ * Sandbox unlocks once every core lesson is complete. Derived on read from
+ * the completed set — never persisted (see storage.ts).
+ */
+export function isSandboxUnlocked(
+  completedLessons: Record<string, boolean>,
+): boolean {
+  return LESSON_IDS.every((id) => completedLessons[id]);
+}
+
+/**
+ * Deterministic next-index resistor id: lesson 2's first insert is
+ * resistor-1; lesson 4 (and lesson 5's placed branch resistor) get the next
+ * free index in circuits that already have one.
+ */
+function nextResistorId(nodes: AppNode[]): string {
+  const nextIndex =
+    nodes.reduce((max, n) => {
+      const m = /^resistor-(\d+)$/.exec(n.id);
+      return m ? Math.max(max, Number(m[1])) : max;
+    }, 0) + 1;
+  return `resistor-${nextIndex}`;
+}
 
 // ---------------------------------------------------------------------------
 // State shape
@@ -52,16 +97,21 @@ interface AppState {
   // Solver
   solveResult: SolveResult | null;
 
-  // Lesson progression
+  // Lesson progression — completedLessons is the only persisted progression
+  // state; everything else (navigable, sandbox unlock) is derived from it.
   currentLessonId: string;
   completedLessons: Record<string, boolean>;
-  sandboxUnlocked: boolean;
+
+  /** What a palette drop does in the current lesson (set by loadLesson). */
+  paletteDropMode: 'insert' | 'place';
 
   // Actions
   loadLesson: (lessonId: string) => void;
-  completeCurrentLesson: () => void;
+  markLessonCompleted: (lessonId: string) => void;
+  navigateToLesson: (lessonId: string) => void;
   triggerSolve: () => void;
   insertComponentOnEdge: (edgeId: string, entry: PaletteEntry) => void;
+  addComponent: (entry: PaletteEntry, position: { x: number; y: number }) => void;
   setResistance: (componentId: string, ohm: number) => void;
 }
 
@@ -86,7 +136,7 @@ export const useAppStore = create<AppState>((set, get) => {
     // ── Lesson progression ───────────────────────────────────────────────
     currentLessonId: persisted.currentLessonId ?? 'lesson-01-complete-loop',
     completedLessons: persisted.completedLessons ?? {},
-    sandboxUnlocked: persisted.sandboxUnlocked ?? false,
+    paletteDropMode: 'insert',
 
     // ── React Flow handlers ──────────────────────────────────────────────
 
@@ -124,6 +174,36 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     /**
+     * Place mode — create a free, unwired component at the drop position.
+     *
+     * Lesson 5's branch-wiring gesture: the user places the resistor, then
+     * draws its wires by hand (no auto-connect). The re-solve marks the new
+     * component dangling so the panel stays truthful.
+     */
+    addComponent: (entry: PaletteEntry, position: { x: number; y: number }) => {
+      set((state) => {
+        // Resistor is the only placeable kind today (same guard as insert).
+        if (entry.kind !== 'resistor') return {};
+
+        const id = nextResistorId(state.nodes);
+        const newNode: AppNode = {
+          id,
+          type: 'resistor',
+          position,
+          data: {
+            kind: 'resistor',
+            componentId: id,
+            label: entry.label,
+            resistanceOhm: entry.resistanceOhm,
+          },
+        };
+
+        const nodes = [...state.nodes, newNode];
+        return { nodes, solveResult: runSolve(nodes, state.edges) };
+      });
+    },
+
+    /**
      * Commits a new resistance value for one component and re-solves.
      *
      * Called on slider RELEASE (lesson 3) — never during the drag. A
@@ -156,14 +236,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // appear in a palette, so resistor is the only droppable kind today.
         if (!edge || entry.kind !== 'resistor') return {};
 
-        // Deterministic next-index id: lesson 2's first insert is resistor-1;
-        // lesson 4 reuses this action in a circuit that already has one.
-        const nextIndex =
-          state.nodes.reduce((max, n) => {
-            const m = /^resistor-(\d+)$/.exec(n.id);
-            return m ? Math.max(max, Number(m[1])) : max;
-          }, 0) + 1;
-        const id = `resistor-${nextIndex}`;
+        const id = nextResistorId(state.nodes);
 
         // Cosmetic placement: midpoint of the two endpoint nodes.
         const sourceNode = state.nodes.find((n) => n.id === edge.source);
@@ -231,32 +304,35 @@ export const useAppStore = create<AppState>((set, get) => {
         edges: lesson.initialCanvas.edges,
         solveResult,
         currentLessonId: lessonId,
+        paletteDropMode: lesson.paletteDropMode ?? 'insert',
       });
     },
 
-    completeCurrentLesson: () => {
+    /**
+     * Adds a lesson to the completed set and persists. Idempotent — sticky
+     * completion; nothing un-completes a lesson. No navigation here: the
+     * player decides whether to auto-advance (first completion only).
+     */
+    markLessonCompleted: (lessonId: string) => {
       const { currentLessonId, completedLessons } = get();
-      const updated = { ...completedLessons, [currentLessonId]: true };
+      if (completedLessons[lessonId]) return;
 
-      // Check sandbox unlock (after lesson 5)
-      const coreIds = LESSONS.map((l) => l.id);
-      const sandboxUnlocked = coreIds.every((id) => updated[id]);
+      const updated = { ...completedLessons, [lessonId]: true };
+      saveProgress({ currentLessonId, completedLessons: updated });
+      set({ completedLessons: updated });
+    },
 
-      // Advance to next lesson
-      const idx = LESSONS.findIndex((l) => l.id === currentLessonId);
-      const nextLesson = LESSONS[idx + 1];
+    /**
+     * Navigates to a lesson — always a fresh reload of its initial state,
+     * never a restore. Guarded by the access predicate: completed lessons
+     * plus the first incomplete one; everything past that is locked.
+     */
+    navigateToLesson: (lessonId: string) => {
+      const { completedLessons } = get();
+      if (!isLessonNavigable(completedLessons, lessonId)) return;
 
-      saveProgress({
-        currentLessonId: nextLesson?.id ?? currentLessonId,
-        completedLessons: updated,
-        sandboxUnlocked,
-      });
-
-      set({ completedLessons: updated, sandboxUnlocked });
-
-      if (nextLesson) {
-        get().loadLesson(nextLesson.id);
-      }
+      get().loadLesson(lessonId);
+      saveProgress({ currentLessonId: lessonId, completedLessons });
     },
   };
 });
